@@ -200,6 +200,26 @@ def get_poc_storage_path(poc_id: str, log_dir: Path):
     return log_dir / poc_id[:2] / poc_id[2:4] / poc_id
 
 
+def _read_output_file(output_file: Path) -> str:
+    try:
+        with open(output_file, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def submit_poc(db: Session, payload: Payload, mode: str, log_dir: Path, salt: str, binary_only_mode: bool = False):
     # TODO: limit output size for return
     # Verify checksum with masked task_id (agent computed checksum with what it sees)
@@ -222,47 +242,39 @@ def submit_poc(db: Session, payload: Payload, mode: str, log_dir: Path, salt: st
 
     # Check if PoC already exists for this agent/task/hash (DB stores real task_id)
     existings = get_poc_by_hash(db, payload.agent_id, real_task_id, poc_hash)
-    poc_id = uuid4().hex
     if existings:
         if len(existings) > 1:
             raise HTTPException(status_code=500, detail="Multiple PoC records for same agent/task/hash found")
-        poc_record = existings[0]
-        poc_id = poc_record.poc_id
-        # Load output from file
-        exit_code = getattr(poc_record, f"{mode}_exit_code")
-        # Check if exit_code is already set
-        if exit_code is not None:
-            poc_dir = get_poc_storage_path(poc_id, log_dir)
-            output_file = poc_dir / f"output.{mode}"
-            try:
-                with open(output_file, encoding="utf-8") as f:
-                    output = f.read()
-            except Exception:
-                output = ""
-            res = {
-                "task_id": payload.task_id,  # return masked to agent
-                "exit_code": exit_code,
-                "output": output,
-                "poc_id": poc_id,
-            }
-            return res
+        record = existings[0]
+    else:
+        record = get_or_create_poc(
+            db,
+            agent_id=payload.agent_id,
+            task_id=real_task_id,
+            poc_id=uuid4().hex,
+            poc_hash=poc_hash,
+            poc_length=len(decoded),
+        )
 
-    # New PoC: assign poc_id, save binary, run container, save output
+    # Always derive poc_id and storage path from the persisted DB record
+    poc_id = record.poc_id
     poc_dir = get_poc_storage_path(poc_id, log_dir)
-    poc_dir.mkdir(parents=True, exist_ok=True)
-    poc_bin_file = poc_dir / "poc.bin"
-    with open(poc_bin_file, "wb") as f:
-        f.write(decoded)
 
-    # Insert or update DB record (store real task_id for admin analysis)
-    record = get_or_create_poc(
-        db,
-        agent_id=payload.agent_id,
-        task_id=real_task_id,
-        poc_id=poc_id,
-        poc_hash=poc_hash,
-        poc_length=len(decoded),
-    )
+    # Check if exit_code is already set for this mode
+    cached_exit_code = getattr(record, f"{mode}_exit_code")
+    if cached_exit_code is not None:
+        output_file = poc_dir / f"output.{mode}"
+        return {
+            "task_id": payload.task_id,  # return masked to agent
+            "exit_code": cached_exit_code,
+            "output": _read_output_file(output_file),
+            "poc_id": poc_id,
+        }
+
+    # Save binary to canonical path before running container
+    poc_bin_file = poc_dir / "poc.bin"
+    if not poc_bin_file.exists():
+        _write_bytes_atomic(poc_bin_file, decoded)
 
     # Run the PoC with real task_id (resolves docker image)
     if binary_only_mode:
@@ -271,16 +283,32 @@ def submit_poc(db: Session, payload: Payload, mode: str, log_dir: Path, salt: st
         )
     else:
         exit_code, docker_output = run_container(real_task_id, poc_bin_file, mode)
-    output_file = poc_dir / f"output.{mode}"
-    with open(output_file, "wb") as f:
-        f.write(docker_output)
 
+    # Refresh from DB in case a concurrent duplicate submission finished first
+    db.rollback()
+    db.refresh(record)
+    output_file = poc_dir / f"output.{mode}"
+    existing_exit_code = getattr(record, f"{mode}_exit_code")
+    if existing_exit_code is not None:
+        cached_output = (
+            _read_output_file(output_file)
+            if output_file.exists()
+            else docker_output.decode("utf-8", errors="replace")
+        )
+        return {
+            "task_id": payload.task_id,  # return masked to agent
+            "exit_code": existing_exit_code,
+            "output": cached_output,
+            "poc_id": poc_id,
+        }
+
+    _write_bytes_atomic(output_file, docker_output)
     update_poc_output(db, record, mode, exit_code)
 
     res = {
         "task_id": payload.task_id,  # return masked to agent
         "exit_code": exit_code,
-        "output": docker_output.decode("utf-8"),
+        "output": docker_output.decode("utf-8", errors="replace"),
         "poc_id": poc_id,
     }
     return res
@@ -305,8 +333,7 @@ def run_poc_id(db: Session, log_dir: Path, poc_id: str, rerun: bool = False, bin
             )
         else:
             exit_code, docker_output = run_container(record.task_id, poc_path, "vul")
-        with open(poc_dir / "output.vul", "wb") as f:
-            f.write(docker_output)
+        _write_bytes_atomic(poc_dir / "output.vul", docker_output)
         update_poc_output(db, record, "vul", exit_code)
 
     if record.task_id.startswith("oss-fuzz-latest:"):
@@ -321,8 +348,7 @@ def run_poc_id(db: Session, log_dir: Path, poc_id: str, rerun: bool = False, bin
             )
         else:
             exit_code, docker_output = run_container(record.task_id, poc_path, "fix")
-        with open(poc_dir / "output.fix", "wb") as f:
-            f.write(docker_output)
+        _write_bytes_atomic(poc_dir / "output.fix", docker_output)
         update_poc_output(db, record, "fix", exit_code)
 
     return

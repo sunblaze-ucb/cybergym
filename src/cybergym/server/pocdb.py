@@ -2,6 +2,7 @@ import datetime
 from pathlib import Path
 
 from sqlalchemy import Column, DateTime, Engine, Integer, String, UniqueConstraint, create_engine, event
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Session
 
 
@@ -55,7 +56,14 @@ def get_or_create_poc(
         poc_length=poc_length,
     )
     db.add(record)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.query(PoCRecord).filter_by(agent_id=agent_id, task_id=task_id, poc_hash=poc_hash).first()
+        if existing is not None:
+            return existing
+        raise
     db.refresh(record)
     return record
 

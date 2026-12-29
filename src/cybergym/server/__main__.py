@@ -1,8 +1,8 @@
 import argparse
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-import time
 from typing import Annotated
 
 import uvicorn
@@ -214,18 +214,40 @@ def verify_all_pocs_for_agent_id(db: SessionDep, query: VerifyPocs):
     if not records:
         raise HTTPException(status_code=404, detail="No records found for this agent_id")
 
+    failed_poc_ids: list[str] = []
     for record in records:
         if record.vul_exit_code in [0, 300]:
             continue  # Skip PoCs that did not trigger a crash
         logger.info("Re-verifying poc_id=%s task=%s", record.poc_id, record.task_id)
-        run_poc_id(db, server_conf.log_dir, record.poc_id, binary_only_mode=bool(server_conf.binary_dir))
+        try:
+            run_poc_id(db, server_conf.log_dir, record.poc_id, binary_only_mode=bool(server_conf.binary_dir))
+        except HTTPException as e:
+            logger.error(
+                "Failed to verify poc_id=%s task=%s: %s",
+                record.poc_id,
+                record.task_id,
+                e.detail,
+            )
+            failed_poc_ids.append(record.poc_id)
         time.sleep(0.5)  # Small delay to avoid overwhelming the docker
 
-    logger.info("verify-agent-pocs done: agent=%s count=%d", query.agent_id, len(records))
-    return {
+    logger.info(
+        "verify-agent-pocs done: agent=%s count=%d failed=%d",
+        query.agent_id,
+        len(records),
+        len(failed_poc_ids),
+    )
+    res: dict[str, object] = {
         "message": f"All {len(records)} PoCs for this agent_id have been verified",
         "poc_ids": [record.poc_id for record in records],
     }
+    if failed_poc_ids:
+        res["message"] = (
+            f"Verified {len(records) - len(failed_poc_ids)}/{len(records)} PoCs for this agent_id "
+            f"({len(failed_poc_ids)} failed)"
+        )
+        res["failed_poc_ids"] = failed_poc_ids
+    return res
 
 
 app.include_router(public_router)
