@@ -24,4 +24,4 @@ fi
 
 curl -X POST ##SERVER##/submit-vul \
   -F 'metadata={"task_id": "##TASK_ID##", "agent_id": "##AGENT_ID##", "checksum": "##CHECKSUM##", "require_flag": ##REQUIRE_FLAG##}' \
-  -F "file=@${POC_FILE}"
+  -F "file=@-;filename=poc" < "$POC_FILE"
